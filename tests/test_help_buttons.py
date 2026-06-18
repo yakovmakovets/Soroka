@@ -4,6 +4,21 @@ from unittest.mock import AsyncMock, MagicMock
 from src.bot.handlers.help_buttons import (
     on_help_button, on_setup_confirm, build_help_keyboard,
 )
+from src.bot.handlers.commands import HELP_TEXT
+
+
+def test_help_text_escapes_markdown_command_underscores():
+    assert "/purge\\_list" in HELP_TEXT
+    assert "/purge\\_list\\_ext" in HELP_TEXT
+    assert "/purge_list " not in HELP_TEXT
+    assert "/purge_list_ext " not in HELP_TEXT
+
+
+def test_help_text_documents_purge_default_days():
+    assert "/purge\\_list [дней]" in HELP_TEXT
+    assert "/purge\\_list\\_ext [дней]" in HELP_TEXT
+    assert "/purge [дней]" in HELP_TEXT
+    assert HELP_TEXT.count("по умолчанию 30 дней") == 3
 
 
 def _ctx_with_owner():

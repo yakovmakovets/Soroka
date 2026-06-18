@@ -44,6 +44,9 @@ BOT_MENU_COMMANDS = [
     BotCommand("export", "Скачать архив базы"),
     BotCommand("models", "Сменить AI-модели"),
     BotCommand("sync", "Проверить удалённые сообщения"),
+    BotCommand("purge_list", "Составить список к удалению"),
+    BotCommand("purge_list_ext", "Показать записи к удалению"),
+    BotCommand("purge", "Физически удалить помеченные записи"),
     BotCommand("reset", "Сбросить состояние диалога"),
 ]
 

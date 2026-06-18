@@ -64,6 +64,9 @@ from src.bot.auth import is_owner
 from src.core import sync_deleted
 from src.core.export import build_export
 from src.core.owners import get_owner
+from src.core.purge_deleted import (
+    PurgeFileError, list_purge_candidates, purge_soft_deleted,
+)
 from src.core.stats import compute_stats, Stats
 
 HELP_TEXT = (
@@ -87,6 +90,10 @@ HELP_TEXT = (
     "/setvps — задать IP/юзера VPS (для /mcp)\n"
     "/setinbox — сменить канал-инбокс\n"
     "/export — выгрузить базу архивом\n"
+    "/sync — синхронизировать сообщения канала, пометить удалённые записи\n"
+    "/purge\\_list [дней] — составить список «к удалению» без удаления данных; по умолчанию 30 дней\n"
+    "/purge\\_list\\_ext [дней] — составить подробный список «к удалению»; по умолчанию 30 дней\n"
+    "/purge [дней] — физически удалить старые помеченные на удаление записи; по умолчанию 30 дней\n"
     "/mcp — конфиг для MCP-сервера\n"
     "/cancel — прервать текущий мастер\n\n"
     "*Поиск по датам и фильтрам*\n"
@@ -492,6 +499,153 @@ async def sync_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+def _parse_purge_args(args: list[str]) -> int | None:
+    if not args:
+        return 30
+    try:
+        grace_days = int(args[0])
+    except ValueError:
+        return None
+    if grace_days < 0:
+        return None
+    if len(args) > 1:
+        return None
+    return grace_days
+
+
+def _format_purge_result(result, *, grace_days: int) -> str:
+    mode = "Список «к удалению»" if result.dry_run else "Физическое удаление"
+    action = "К удалению" if result.dry_run else "Удалено"
+    lines = [
+        f"{mode}: помеченные на удаление {grace_days}+ дн. назад",
+        f"Заметок найдено: {result.matched_notes}",
+        f"{action} заметок: {result.deleted_notes}",
+        f"{action} векторов: {result.deleted_vectors}",
+        f"{action} строк вложений: {result.deleted_attachment_rows}",
+        f"{action} файлов: {result.deleted_files}",
+        f"Файлов уже не было: {result.missing_files}",
+    ]
+    if result.dry_run:
+        lines.append("")
+        lines.append(f"Для физического удаления выполни: /purge {grace_days}")
+    return "\n".join(lines)
+
+
+def _candidate_preview(candidate) -> str:
+    title = (candidate.title or candidate.source_url or "").strip()
+    lines = [line.strip() for line in (candidate.content or "").splitlines()]
+    lines = [line for line in lines if line]
+    if not title and lines:
+        title = lines[0]
+        lines = lines[1:]
+    body = "\n".join(lines[:3])
+    if len(body) > 700:
+        body = body[:700].rstrip() + "..."
+    when = datetime.fromtimestamp(
+        candidate.deleted_at, tz=timezone.utc,
+    ).strftime("%Y-%m-%d")
+    head = f"#{candidate.id} · {when} · {candidate.kind}"
+    parts = [head]
+    if title:
+        parts.append(title[:200])
+    if body:
+        parts.append(body)
+    return "\n".join(parts)
+
+
+def _split_messages(lines: list[str], *, limit: int = 3600) -> list[str]:
+    messages: list[str] = []
+    current = ""
+    for line in lines:
+        block = line if not current else current + "\n\n" + line
+        if len(block) <= limit:
+            current = block
+            continue
+        if current:
+            messages.append(current)
+        current = line[:limit]
+    if current:
+        messages.append(current)
+    return messages
+
+
+async def _run_purge_command(
+    update: Update, ctx: ContextTypes.DEFAULT_TYPE, *,
+    dry_run: bool, extended: bool = False,
+) -> None:
+    """Составить список или физически удалить старые помеченные записи."""
+    settings = ctx.application.bot_data["settings"]
+    conn = ctx.application.bot_data["conn"]
+    message = update.effective_message
+    if message is None:
+        return
+    if update.effective_user is None or not is_owner(
+        update.effective_user.id, settings.owner_telegram_id
+    ):
+        return
+
+    parsed = _parse_purge_args(getattr(ctx, "args", []) or [])
+    if parsed is None:
+        command = "/purge_list_ext" if extended else (
+            "/purge_list" if dry_run else "/purge"
+        )
+        action = (
+            "составить подробный список «к удалению»"
+            if extended else "составить список «к удалению»"
+            if dry_run else "физически удалить записи"
+        )
+        await message.reply_text(
+            f"Использование: {command} [дней]\n"
+            f"Команда позволяет {action}, помеченные на удаление "
+            "не менее указанного числа дней назад.\n"
+            f"Если дни не указаны, используется 30 дней.\n"
+            f"Пример: {command} 5"
+        )
+        return
+    grace_days = parsed
+    attachments_root = Path(settings.db_path).parent / "attachments"
+    try:
+        result = purge_soft_deleted(
+            conn,
+            grace_seconds=grace_days * 86400,
+            dry_run=dry_run,
+            attachments_root=attachments_root,
+        )
+    except PurgeFileError as e:
+        await message.reply_text(f"❌ физическое удаление остановлено: {e}")
+        return
+    except Exception as e:
+        await message.reply_text(f"❌ ошибка физического удаления: {e}")
+        return
+    await message.reply_text(
+        _format_purge_result(result, grace_days=grace_days)
+    )
+    if extended and result.matched_notes:
+        candidates = list_purge_candidates(
+            conn, grace_seconds=grace_days * 86400,
+        )
+        lines = [
+            f"Подробный список «к удалению»: {len(candidates)} записей",
+            *(_candidate_preview(candidate) for candidate in candidates),
+        ]
+        for text in _split_messages(lines):
+            await message.reply_text(text)
+
+
+async def purge_list_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_purge_command(update, ctx, dry_run=True)
+
+
+async def purge_list_ext_command(
+    update: Update, ctx: ContextTypes.DEFAULT_TYPE,
+) -> None:
+    await _run_purge_command(update, ctx, dry_run=True, extended=True)
+
+
+async def purge_command(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    await _run_purge_command(update, ctx, dry_run=False)
+
+
 def register_command_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("status", status_command))
@@ -501,6 +655,9 @@ def register_command_handlers(app: Application) -> None:
     app.add_handler(CommandHandler("mcp", mcp_command))
     app.add_handler(CommandHandler("export", export_command))
     app.add_handler(CommandHandler("sync", sync_command))
+    app.add_handler(CommandHandler("purge_list", purge_list_command))
+    app.add_handler(CommandHandler("purge_list_ext", purge_list_ext_command))
+    app.add_handler(CommandHandler("purge", purge_command))
     for kind in PENDING_PROMPTS:
         app.add_handler(CommandHandler(f"set{kind}", _make_set_command(kind)))
     # The pending-set handler must run BEFORE search handler.

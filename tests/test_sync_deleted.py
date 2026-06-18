@@ -316,3 +316,173 @@ async def test_sync_command_rejects_non_owner(tmp_path, monkeypatch):
     await sync_command(update, ctx)
     assert called["hits"] == 0
     update.message.reply_text.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_purge_list_command_lists_without_deleting(tmp_path, monkeypatch):
+    from src.bot.handlers.commands import purge_list_command
+    from src.core.purge_deleted import PurgeResult
+
+    called = {}
+
+    def fake_purge(conn, *, grace_seconds, dry_run, attachments_root):
+        called["grace_seconds"] = grace_seconds
+        called["dry_run"] = dry_run
+        called["attachments_root"] = attachments_root
+        return PurgeResult(dry_run=True, matched_notes=3)
+
+    monkeypatch.setattr("src.bot.handlers.commands.purge_soft_deleted", fake_purge, )
+
+    conn = _setup_db(tmp_path)
+    settings = MagicMock(owner_telegram_id=42, db_path=str(tmp_path / "x.db"))
+    ctx = MagicMock(args=["14"])
+    ctx.application.bot_data = {"settings": settings, "conn": conn}
+    update = MagicMock()
+    update.effective_user.id = 42
+    update.message.reply_text = AsyncMock()
+    update.effective_message = update.message
+
+    await purge_list_command(update, ctx)
+
+    assert called["grace_seconds"] == 14 * 86400
+    assert called["dry_run"] is True
+    assert called["attachments_root"] == tmp_path / "attachments"
+    text = update.message.reply_text.call_args.args[0]
+    assert "Список" in text
+    assert "К удалению" in text
+    assert "/purge 14" in text
+
+
+@pytest.mark.asyncio
+async def test_purge_list_command_uses_args_from_edited_message(tmp_path, monkeypatch):
+    from src.bot.handlers.commands import purge_list_command
+    from src.core.purge_deleted import PurgeResult
+
+    called = {}
+
+    def fake_purge(conn, *, grace_seconds, dry_run, attachments_root):
+        called["grace_seconds"] = grace_seconds
+        called["dry_run"] = dry_run
+        return PurgeResult(dry_run=True, matched_notes=0)
+
+    monkeypatch.setattr("src.bot.handlers.commands.purge_soft_deleted", fake_purge, )
+
+    conn = _setup_db(tmp_path)
+    settings = MagicMock(owner_telegram_id=42, db_path=str(tmp_path / "x.db"))
+    ctx = MagicMock(args=["5"])
+    ctx.application.bot_data = {"settings": settings, "conn": conn}
+    update = MagicMock()
+    update.effective_user.id = 42
+    update.message = None
+    update.effective_message.reply_text = AsyncMock()
+
+    await purge_list_command(update, ctx)
+
+    assert called["grace_seconds"] == 5 * 86400
+    update.effective_message.reply_text.assert_awaited_once()
+    text = update.effective_message.reply_text.call_args.args[0]
+    assert "5+ дн. назад" in text
+
+
+@pytest.mark.asyncio
+async def test_purge_list_ext_command_sends_candidate_previews(tmp_path, monkeypatch):
+    from src.bot.handlers.commands import purge_list_ext_command
+    from src.core.purge_deleted import PurgeCandidate, PurgeResult
+
+    def fake_purge(conn, *, grace_seconds, dry_run, attachments_root):
+        return PurgeResult(dry_run=True, matched_notes=2)
+
+    def fake_candidates(conn, *, grace_seconds):
+        return [
+            PurgeCandidate(
+                id=1, deleted_at=1700000000, kind="text",
+                title="Первая заметка", content="строка 1\nстрока 2\nстрока 3\nстрока 4",
+                source_url=None,
+            ),
+            PurgeCandidate(
+                id=2, deleted_at=1700000001, kind="web",
+                title=None, content="https://example.com\nописание",
+                source_url="https://example.com",
+            ),
+        ]
+
+    monkeypatch.setattr("src.bot.handlers.commands.purge_soft_deleted", fake_purge, )
+    monkeypatch.setattr("src.bot.handlers.commands.list_purge_candidates", fake_candidates, )
+
+    conn = _setup_db(tmp_path)
+    settings = MagicMock(owner_telegram_id=42, db_path=str(tmp_path / "x.db"))
+    ctx = MagicMock(args=["14"])
+    ctx.application.bot_data = {"settings": settings, "conn": conn}
+    update = MagicMock()
+    update.effective_user.id = 42
+    update.message.reply_text = AsyncMock()
+    update.effective_message = update.message
+
+    await purge_list_ext_command(update, ctx)
+
+    assert update.message.reply_text.await_count == 2
+    text = update.message.reply_text.await_args_list[1].args[0]
+    assert "Подробный список" in text
+    assert "#1" in text and "Первая заметка" in text
+    assert "строка 1" in text and "строка 3" in text
+    assert "строка 4" not in text
+    assert "#2" in text and "https://example.com" in text
+
+
+@pytest.mark.asyncio
+async def test_purge_command_deletes(tmp_path, monkeypatch):
+    from src.bot.handlers.commands import purge_command
+    from src.core.purge_deleted import PurgeResult
+
+    called = {}
+
+    def fake_purge(conn, *, grace_seconds, dry_run, attachments_root):
+        called["dry_run"] = dry_run
+        return PurgeResult(
+            dry_run=False, matched_notes=2, deleted_notes=2,
+            deleted_vectors=2, deleted_attachment_rows=1, deleted_files=1,
+        )
+
+    monkeypatch.setattr("src.bot.handlers.commands.purge_soft_deleted", fake_purge, )
+
+    conn = _setup_db(tmp_path)
+    settings = MagicMock(owner_telegram_id=42, db_path=str(tmp_path / "x.db"))
+    ctx = MagicMock(args=["7"])
+    ctx.application.bot_data = {"settings": settings, "conn": conn}
+    update = MagicMock()
+    update.effective_user.id = 42
+    update.message.reply_text = AsyncMock()
+    update.effective_message = update.message
+
+    await purge_command(update, ctx)
+
+    assert called["dry_run"] is False
+    text = update.message.reply_text.call_args.args[0]
+    assert "Физическое удаление" in text
+    assert "Удалено заметок: 2" in text
+
+
+@pytest.mark.asyncio
+async def test_purge_command_rejects_non_owner(tmp_path, monkeypatch):
+    from src.bot.handlers.commands import purge_command
+
+    called = {"hits": 0}
+
+    def fake_purge(*a, **kw):
+        called["hits"] += 1
+
+    monkeypatch.setattr("src.bot.handlers.commands.purge_soft_deleted", fake_purge, )
+
+    conn = _setup_db(tmp_path)
+    settings = MagicMock(owner_telegram_id=42, db_path=str(tmp_path / "x.db"))
+    ctx = MagicMock(args=["0"])
+    ctx.application.bot_data = {"settings": settings, "conn": conn}
+    update = MagicMock()
+    update.effective_user.id = 999
+    update.message.reply_text = AsyncMock()
+    update.effective_message = update.message
+
+    await purge_command(update, ctx)
+
+    assert called["hits"] == 0
+    update.message.reply_text.assert_not_called()
